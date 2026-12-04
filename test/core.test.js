@@ -121,3 +121,30 @@ test('agents can name a project by id, name or any folder inside it', () => {
   assert.equal(P.findProject(path.join(P.projectDir(id), 'scenes')), id);
   assert.equal(P.findProject('/nowhere/at/all'), null);
 });
+
+test('export draws with as many browsers as memory allows, one for sequential scenes', () => {
+  const GB = 1024 ** 3;
+  assert.equal(X.sceneWorkers(1800, { sequential: true }), 1);
+  assert.equal(X.sceneWorkers(30), 1);   // a one-second scene is not worth a second browser
+  assert.ok(X.sceneWorkers(1800) >= 1 && X.sceneWorkers(1800) <= 4);
+  assert.equal(X.affordableWorkers(2 * GB, 12 * GB), 5);   // 2 GB stay free for everything else
+  assert.equal(X.affordableWorkers(3 * GB, 4 * GB), 0);
+  assert.equal(X.affordableWorkers(1, 3 * GB), 2);          // tiny measurements count as half a gigabyte
+});
+
+test('messages for the agent chat are logged, marked delivered and answered', () => {
+  const id = P.createProject('Origin chat');
+  assert.equal(A.originInfo(id), null);   // no agent chat has opened it yet
+  fs.mkdirSync(path.join(P.projectDir(id), '.cm'), { recursive: true });
+  fs.writeFileSync(path.join(P.projectDir(id), '.cm', 'origin.json'), JSON.stringify({ agent: 'claude', cwd: '/nowhere', session: 'no-such-session' }));
+  const o = A.originInfo(id);
+  assert.equal(o.agent, 'claude');
+  assert.equal(o.canResume, false);   // its transcript does not exist here
+  A.addMessages(id, [{ role: 'user', text: 'make the title red', via: 'origin', delivery: 'queued', mid: 'm1' }]);
+  A.markDelivered(id, ['m1']);
+  A.addReply(id, 'The title is red now.', 'claude');
+  const msgs = A.loadChat(id).messages;
+  assert.equal(msgs[0].delivery, 'live');
+  assert.equal(msgs[1].role, 'agent');
+  assert.equal(msgs[1].parts[0].text, 'The title is red now.');
+});

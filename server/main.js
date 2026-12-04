@@ -197,8 +197,13 @@ route('POST', '/api/open', async (req, res) => {
 });
 route('POST', '/api/projects/:id/origin', async (req, res, m) => {
   const b = await body(req);
-  writeJson(path.join(P.projectDir(m.id), '.cm', 'origin.json'), { agent: String(b.agent || ''), cwd: String(b.cwd || ''), time: Date.now() });
+  writeJson(path.join(P.projectDir(m.id), '.cm', 'origin.json'), { agent: String(b.agent || ''), cwd: String(b.cwd || ''), session: b.session ? String(b.session) : undefined, time: Date.now() });
   json(res, 200, { ok: true });
+});
+// the agent chat that made the project: who it is, and whether it is listening right now
+route('GET', '/api/projects/:id/origin', (req, res, m) => {
+  const o = A.originInfo(m.id);
+  json(res, 200, o ? { agent: o.agent, name: o.name, canResume: o.canResume, busy: o.busy, waiting: waitingCount(m.id), running: A.isRunning(m.id) } : { agent: null, waiting: waitingCount(m.id) });
 });
 route('POST', '/api/projects/:id/cover', async (req, res, m) => {
   const b = await body(req, 4e6); const mm = /^data:image\/jpeg;base64,(.+)$/.exec(b.image || '');
@@ -221,6 +226,34 @@ route('POST', '/api/projects/:id/folder', async (req, res, m) => { const b = awa
 const waiters = new Map();   // project → Set(resolve)
 const inboxFile = id => path.join(P.projectDir(id), '.cm', 'inbox.json');
 function waitingCount(id) { return waiters.get(id)?.size || 0; }
+// messages for the agent chat that nobody is waiting for yet; codemotion_wait picks them all up in order
+function readInbox(id) {
+  const box = readJson(inboxFile(id), null);
+  if (!box) return [];
+  return Array.isArray(box.items) ? box.items : box.prompt ? [{ prompt: box.prompt, ids: box.ids || [], time: box.time }] : [];
+}
+function toAgentChat(id, item) {   // → 'live' (handed to a waiting chat) or 'queued'
+  const set = waiters.get(id);
+  if (set?.size) { for (const r of set) r({ prompt: item.prompt }); set.clear(); broadcast('waiting', { count: 0 }, id); return 'live'; }
+  writeJson(inboxFile(id), { items: [...readInbox(id), { ...item, time: Date.now() }] });
+  return 'queued';
+}
+const REPLY_HINT = 'When it is done, call codemotion_wait with "reply" set to a one- or two-sentence answer: the user reads it in Code Motion\'s chat.';
+// The side chat's "your agent chat" target: hand the message to that chat while it waits for notes, queue it while it
+// is in the middle of a turn, and otherwise continue the same Claude Code conversation in the background.
+function deliverToOrigin(id, { prompt, display, notes, model }) {
+  const o = A.originInfo(id);
+  if (!o) throw P.httpError(404, 'No agent chat has opened this project yet. Ask for the video in your coding agent\'s chat, or switch this chat to "Separate chat".');
+  const mid = 'm' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  const user = { role: 'user', text: display, notes: notes?.length ? notes : undefined, via: 'origin', mid };
+  if (waitingCount(id) || !o.canResume || o.busy || A.isRunning(id)) {
+    const delivery = toAgentChat(id, { prompt: `${prompt}\n\n${REPLY_HINT}`, ids: notes || [], mid });
+    A.addMessages(id, [{ ...user, delivery }]);
+    return { ok: true, delivery, agent: o.agent };
+  }
+  A.sendChat(id, prompt, { display, notes, model, origin: o });
+  return { ok: true, delivery: 'background', agent: o.agent };
+}
 route('GET', '/api/projects/:id/notes', (req, res, m) => json(res, 200, N.loadNotes(m.id)));
 route('POST', '/api/projects/:id/notes', async (req, res, m) => { const n = N.addNote(m.id, await body(req, 40e6)); json(res, 200, n); });
 route('PATCH', '/api/projects/:id/notes/:nid', async (req, res, m) => json(res, 200, N.updateNote(m.id, m.nid, await body(req))));
@@ -231,22 +264,25 @@ route('POST', '/api/projects/:id/notes/send', async (req, res, m) => {
   if (b.target === 'read') { N.markSent(m.id, ids); return json(res, 200, { prompt }); }
   if (b.target === 'agent') {   // the agent waiting in its own chat (codemotion_wait)
     N.markSent(m.id, ids);
-    const set = waiters.get(m.id);
-    if (set?.size) { for (const r of set) r({ prompt }); set.clear(); }
-    else writeJson(inboxFile(m.id), { prompt, ids, time: Date.now() });
+    const delivery = toAgentChat(m.id, { prompt, ids });
     broadcast('waiting', { count: waitingCount(m.id) }, m.id);
-    return json(res, 200, { ok: true, delivered: !!set?.size });
+    return json(res, 200, { ok: true, delivered: delivery === 'live' });
   }
   const notes = N.loadNotes(m.id).filter(n => ids.includes(n.id));
   const display = `${notes.length === 1 ? 'Fix note' : `Fix ${notes.length} notes`}: ${notes.map(n => `#${n.n} ${n.text || '(mark)'}`).join(' · ')}${b.extra ? `\n${b.extra}` : ''}`;
+  if (b.target === 'origin') { const r = deliverToOrigin(m.id, { prompt, display, notes: ids, model: b.model }); N.markSent(m.id, ids); return json(res, 200, r); }
   const r = A.sendChat(m.id, prompt, { display, notes: ids, agent: b.agent, model: b.model });
   N.markSent(m.id, ids);
   json(res, 200, r);
 });
 route('GET', '/api/projects/:id/wait', (req, res, m, url) => {
   P.loadProject(m.id);
-  const pending = readJson(inboxFile(m.id), null);
-  if (pending?.prompt) { fs.rmSync(inboxFile(m.id), { force: true }); return json(res, 200, { prompt: pending.prompt }); }
+  const pending = readInbox(m.id);
+  if (pending.length) {
+    fs.rmSync(inboxFile(m.id), { force: true });
+    A.markDelivered(m.id, pending.map(x => x.mid).filter(Boolean));
+    return json(res, 200, { prompt: pending.map(x => x.prompt).join('\n\n---\n\n') });
+  }
   const timeout = Math.min(100, Math.max(1, +url.searchParams.get('timeout') || 60)) * 1000;
   let set = waiters.get(m.id); if (!set) waiters.set(m.id, set = new Set());
   let done = false;
@@ -347,6 +383,9 @@ route('GET', '/p/:id/media', async (req, res, m, url) => {
 
 route('POST', '/api/projects/:id/export', (req, res, m) => json(res, 200, X.startExport(m.id, `http://${HOST}:${PORT}`)));
 route('GET', '/api/jobs', (req, res) => json(res, 200, X.listJobs()));
+// raw frames from a scene page during an export (same origin; the token is per export browser).
+// No "cache-control: no-store" here: with it, Chrome keeps every uploaded frame in memory (16 MB a frame).
+route('POST', '/api/export-sink/:token', async (req, res, m) => { await X.acceptFrame(m.token, req); res.writeHead(200, { 'content-type': 'text/plain' }); res.end('ok'); });
 route('POST', '/api/jobs/:job/cancel', (req, res, m) => json(res, 200, { ok: X.cancelJob(m.job) }));
 route('POST', '/api/projects/:id/open-export', async (req, res, m) => {
   const b = await body(req); const f = path.resolve(P.projectDir(m.id), String(b.file || ''));
@@ -362,7 +401,17 @@ route('GET', '/api/projects/:id/exports', (req, res, m) => {
 route('GET', '/api/agents', async (req, res, m, url) => json(res, 200, await A.checkSignIn(url.searchParams.get('recheck') === '1')));
 route('POST', '/api/agents/:agent/signin', (req, res, m) => json(res, 200, A.openSignIn(m.agent)));
 route('GET', '/api/projects/:id/chat', (req, res, m) => json(res, 200, A.loadChat(m.id)));
-route('POST', '/api/projects/:id/chat', async (req, res, m) => { const b = await body(req); json(res, 200, A.sendChat(m.id, b.text, { context: b.context, agent: b.agent, model: b.model })); });
+route('POST', '/api/projects/:id/chat', async (req, res, m) => {
+  const b = await body(req);
+  if (b.target !== 'origin') return json(res, 200, A.sendChat(m.id, b.text, { context: b.context, agent: b.agent, model: b.model }));
+  const c = b.context || {}, ctx = [];
+  if (c.playhead != null) ctx.push(`playhead at ${(+c.playhead).toFixed(2)} s`);
+  if (c.selected) ctx.push(`selected clip: ${c.selected}`);
+  const prompt = `[Code Motion — message from the user in the chat beside the preview of project "${m.id}" (folder ${P.projectDir(m.id)})${ctx.length ? `; ${ctx.join('; ')}` : ''}]\n${String(b.text || '')}`;
+  json(res, 200, deliverToOrigin(m.id, { prompt, display: String(b.text || ''), model: b.model }));
+});
+// the origin chat's answer to a message it got through codemotion_wait (its "reply" argument)
+route('POST', '/api/projects/:id/chat/reply', async (req, res, m) => { const b = await body(req); if (String(b.text || '').trim()) A.addReply(m.id, b.text, b.agent); json(res, 200, { ok: true }); });
 route('POST', '/api/projects/:id/chat/stop', (req, res, m) => json(res, 200, { ok: A.stopChat(m.id) }));
 route('DELETE', '/api/projects/:id/chat', (req, res, m) => { A.clearChat(m.id); json(res, 200, { ok: true }); });
 
@@ -424,4 +473,4 @@ server.listen(PORT, HOST, () => {
     setTimeout(() => K.repair().then(f => f.length && console.log('Reconnected:', f.join(', ')), () => { }), 5000).unref();
 });
 server.on('error', e => { console.error(e.code === 'EADDRINUSE' ? `Port ${PORT} is in use (another Code Motion is probably running).` : e.message); process.exit(1); });
-for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => { for (const id of watchers.keys()) unwatchProject(id); process.exit(0); });
+for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => { for (const id of watchers.keys()) unwatchProject(id); X.stopAll(); process.exit(0); });

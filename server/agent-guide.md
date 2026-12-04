@@ -44,7 +44,10 @@ export: the user presses Export in the app.
   no state carried between frames, no unseeded `Math.random()`), so any frame can be drawn in any order;
 - `window.READY = true` once fonts/images are loaded;
 - keep the page background transparent when the scene should sit over video (titles, lower thirds, callouts).
-`scenes/<name>/scene.json`: `{ "name": "Title", "duration": 5, "transparent": true }`.
+`scenes/<name>/scene.json`: `{ "name": "Title", "duration": 5, "transparent": true }`. Set `"transparent": false`
+for full-frame scenes that cover everything below (smaller, faster export cache). Export draws stretches of a scene
+in several browsers at once, so it relies on the pure-function rule; only if a scene truly cannot follow it, add
+`"sequential": true`. A page that is just one canvas of the project's size exports fastest.
 To use a scene, add a clip with `"type": "scene", "src": "scenes/<name>"`. Start from an existing scene folder.
 
 ## Working style

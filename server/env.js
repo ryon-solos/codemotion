@@ -109,12 +109,15 @@ function findBrowser() {
   return null;
 }
 
-// Run heavy work politely: low CPU and disk priority on Linux/macOS.
-export function politeSpawnArgs(cmd, args) {
+// Run heavy work politely: low CPU and disk priority on Linux/macOS. Background work (thumbnails, proxies) only gets
+// the disk when nothing else wants it; an export the user is waiting for runs at a milder priority, because the idle
+// disk class can stall its large writes for minutes while other programs read and write.
+export function politeSpawnArgs(cmd, args, { foreground = false } = {}) {
   const t = getTools();
   if (IS_WIN) return [cmd, args];
-  if (t.ionice && t.nice) return [t.ionice, ['-c', '3', t.nice, '-n', '12', cmd, ...args]];
-  if (t.nice) return [t.nice, ['-n', '12', cmd, ...args]];
+  const nice = foreground ? '5' : '12', io = foreground ? ['-c', '2', '-n', '7'] : ['-c', '3'];
+  if (t.ionice && t.nice) return [t.ionice, [...io, t.nice, '-n', nice, cmd, ...args]];
+  if (t.nice) return [t.nice, ['-n', nice, cmd, ...args]];
   return [cmd, args];
 }
 

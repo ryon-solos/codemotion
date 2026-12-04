@@ -32,7 +32,10 @@ async function resolveProject(ref) {
   if (!r.id) throw new Error(ref ? `No Code Motion project "${ref}". Create one with codemotion_new.` : 'This folder is not a Code Motion project: pass "project" (its name or folder), or create one with codemotion_new.');
   return r.id;
 }
-const origin = id => api(`/api/projects/${encodeURIComponent(id)}/origin`, 'POST', { agent: AGENT_OF(client), cwd: process.cwd() }).catch(() => { });
+// Which chat is working on the project: Claude Code tells its tool servers the conversation's id, so Code Motion's side
+// chat can send messages to this very conversation (live while it waits in codemotion_wait).
+const session = () => AGENT_OF(client) === 'claude' ? process.env.CLAUDE_CODE_SESSION_ID || undefined : undefined;
+const origin = id => api(`/api/projects/${encodeURIComponent(id)}/origin`, 'POST', { agent: AGENT_OF(client), cwd: process.cwd(), session: session() }).catch(() => { });
 
 // ---------- tools
 const S = (props, required = []) => ({ type: 'object', properties: props, required });
@@ -46,8 +49,8 @@ const TOOLS = [
     inputSchema: S({ project: str('Project name, id or folder'), files: { type: 'array', items: { type: 'string' } }, place: { type: 'boolean' } }, ['files']) },
   { name: 'codemotion_project', description: 'Facts about a project: folder, size, fps, timeline clips, scenes, open notes, exports.',
     inputSchema: S({ project: str('Project name, id or folder (default: the current folder)') }) },
-  { name: 'codemotion_wait', description: 'Wait for the user instead of ending your turn: returns as soon as they send review notes from Code Motion (exact frame, time, marked position, pictures). "Nothing yet" means call it again.',
-    inputSchema: S({ project: str('Project name, id or folder'), seconds: num('How long to wait (default about 5 minutes)') }) },
+  { name: 'codemotion_wait', description: 'Wait for the user instead of ending your turn: returns as soon as they send review notes or type a message in Code Motion\'s chat (notes come with the exact frame, time, marked position and pictures). "Nothing yet" means call it again. After handling a message, call it again with "reply": your short answer, which the user reads in Code Motion.',
+    inputSchema: S({ project: str('Project name, id or folder'), seconds: num('How long to wait (default about 5 minutes)'), reply: str('Optional: your one- or two-sentence answer to what you got from the last codemotion_wait, shown in Code Motion\'s chat') }) },
   { name: 'codemotion_notes', description: 'All open review notes of a project with their exact time, frame, marked pixel area, what is on screen, and the paths of the marked frame pictures.',
     inputSchema: S({ project: str('Project name, id or folder') }) },
   { name: 'codemotion_note_done', description: 'Mark a review note fixed after changing the code, with a one-sentence reply the user sees.',
@@ -89,6 +92,7 @@ async function call(name, a = {}) {
   if (name === 'codemotion_note_done') { await api(`/api/projects/${pid}/notes/${encodeURIComponent(a.id)}`, 'PATCH', { status: 'fixed', reply: a.reply || 'Fixed' }); return 'Marked fixed.'; }
   if (name === 'codemotion_wait') {
     await origin(id);
+    if (a.reply) await api(`/api/projects/${pid}/chat/reply`, 'POST', { text: String(a.reply), agent: AGENT_OF(client) }).catch(() => { });
     const limit = Math.min(540, +a.seconds || (/codex|unknown/.test(AGENT_OF(client)) ? 50 : 300));
     const end = Date.now() + limit * 1000;
     while (Date.now() < end) {

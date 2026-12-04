@@ -1,6 +1,9 @@
 // The side chat: finds the coding agents installed on this computer and runs them inside the project folder.
 // No MCP registration and no setup: the agent reads the project's CLAUDE.md / AGENTS.md, edits project.json and
 // scenes/, and the editor shows each change as the file watcher sees it.
+// It can also talk to the agent chat that made the project (its "origin", recorded by the codemotion tools): main.js
+// hands a message to that chat live while it waits in codemotion_wait, queues it while that chat is busy, and
+// otherwise this file continues that same Claude Code conversation (--resume <its session>) in the background.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -86,10 +89,11 @@ export function pickAgent(wanted) {
 // ---- chat history (in the project's .cm folder)
 const chatFile = id => path.join(projectDir(id), '.cm', 'chat.json');
 export function loadChat(id) {
-  const c = readJson(chatFile(id), null) || { sessions: {}, messages: [] };
-  c.running = running.has(id);
-  return c;
+  const live = running.get(id)?.chat;   // a turn in progress holds the newest copy
+  const c = live || readJson(chatFile(id), null) || { sessions: {}, messages: [] };
+  return { ...c, running: running.has(id) };
 }
+function chatObj(id) { return running.get(id)?.chat || readJson(chatFile(id), null) || { sessions: {}, messages: [] }; }
 function saveChat(id, c) {
   const { running: _, ...rest } = c;
   rest.messages = rest.messages.slice(-200);
@@ -97,7 +101,7 @@ function saveChat(id, c) {
 }
 export function clearChat(id) { if (running.has(id)) stopChat(id); writeJson(chatFile(id), { sessions: {}, messages: [] }); }
 
-const running = new Map();   // project id → { proc, agent }
+const running = new Map();   // project id → { proc, agent, chat }
 let emit = () => { };
 export function onChat(fn) { emit = fn; }
 export function isRunning(id) { return running.has(id); }
@@ -106,17 +110,19 @@ export function anyRunning() { return running.size > 0; }
 const SYSTEM = `You are working inside Code Motion, a local video editor. The user sees this project's preview and timeline beside this chat; every file you save appears there within a second. Read CLAUDE.md / AGENTS.md in this folder for the project format. Work only inside this project folder; do not explore parent folders. Edit project.json and scenes/ directly. The user usually sends review notes: each has the exact time, frame, pixel position and a picture of the frame with the spot marked in red; open the pictures before changing anything. Do not export or render the final video (the user presses Export). Keep answers short: say what changed and where on the timeline.`;
 
 // opts: { context, agent, model, display (what the chat shows instead of the full prompt), notes (note ids) }
+// opts.origin (from originInfo): continue the agent chat that made the project instead of this side chat's own one
 export function sendChat(id, text, opts = {}) {
-  const { context = {}, agent: agentId, model, display, notes } = opts;
+  const { context = {}, agent: agentId, model, display, notes, origin } = opts;
   if (running.has(id)) throw Object.assign(new Error('The agent is still working on the last message'), { status: 409 });
-  const agent = pickAgent(agentId);
+  const agent = origin ? detectAgents().find(a => a.id === origin.agent) : pickAgent(agentId);
   if (!agent) throw Object.assign(new Error('No coding agent found. Install Claude Code, Codex or OpenCode.'), { status: 404 });
   const dir = projectDir(id);
   writeAgentGuide(dir);
   fs.mkdirSync(path.join(dir, '.cm', 'tmp'), { recursive: true });
-  const chat = loadChat(id);
-  chat.messages.push({ role: 'user', text: String(display || text), notes: notes || undefined, time: Date.now() });
-  const reply = { role: 'agent', agent: agent.id, model: model || undefined, parts: [], time: Date.now(), status: 'working' };
+  const chat = chatObj(id);
+  const via = origin ? 'origin' : undefined;
+  chat.messages.push({ role: 'user', text: String(display || text), notes: notes || undefined, via, delivery: origin ? 'background' : undefined, time: Date.now() });
+  const reply = { role: 'agent', agent: agent.id, model: model || undefined, via, parts: [], time: Date.now(), status: 'working' };
   chat.messages.push(reply);
   saveChat(id, chat);
 
@@ -125,10 +131,11 @@ export function sendChat(id, text, opts = {}) {
   if (context.selected) ctx.push(`selected clip: ${context.selected}`);
   const prompt = (ctx.length ? `[Code Motion: ${ctx.join('; ')}]\n` : '') + text;
 
-  const session = chat.sessions?.[agent.id];
-  const { cmd, args } = commandFor(agent, prompt, session, model);
-  const proc = spawn(cmd, args, { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'], detached: !IS_WIN, env: { ...process.env, CODEMOTION: '1' } });
-  running.set(id, { proc, agent });
+  const session = origin ? origin.session : chat.sessions?.[agent.id];
+  const { cmd, args } = commandFor(agent, prompt, session, model, origin ? dir : null);
+  const proc = spawn(cmd, args, { cwd: origin ? origin.cwd : dir, stdio: ['ignore', 'pipe', 'pipe'], detached: !IS_WIN, env: { ...process.env, CODEMOTION: '1' } });
+  running.set(id, { proc, agent, chat });
+  const sessionsOf = origin ? { sessions: {} } : chat;   // the origin's session id never replaces this chat's own
   const push = () => emit(id, { type: 'update', message: reply, running: true });
   emit(id, { type: 'start', messages: chat.messages, running: true });
 
@@ -136,7 +143,7 @@ export function sendChat(id, text, opts = {}) {
   const saveSoon = () => { clearTimeout(saveTimer); saveTimer = setTimeout(() => saveChat(id, chat), 800); };
   const handle = line => {
     let ev; try { ev = JSON.parse(line); } catch { return; }
-    const changed = PARSERS[agent.id](ev, reply, chat, dir);
+    const changed = PARSERS[agent.id](ev, reply, sessionsOf, dir);
     if (changed) { push(); saveSoon(); }
   };
   proc.stdout.on('data', d => { buf += d; const lines = buf.split('\n'); buf = lines.pop(); for (const l of lines) if (l.trim()) handle(l); });
@@ -155,9 +162,53 @@ export function sendChat(id, text, opts = {}) {
   return { ok: true, agent: agent.id };
 }
 
+// messages that did not come from a turn run here: notes or text handed to the origin chat, and its answers
+export function addMessages(id, msgs) {
+  const chat = chatObj(id);
+  chat.messages.push(...msgs.map(m => ({ time: Date.now(), ...m })));
+  if (!running.has(id)) saveChat(id, chat);
+  emit(id, { type: 'messages', messages: chat.messages, running: running.has(id) });
+}
+export function markDelivered(id, mids) {
+  if (!mids.length) return;
+  const chat = chatObj(id); let n = 0;
+  for (const m of chat.messages) if (m.mid && mids.includes(m.mid) && m.delivery === 'queued') { m.delivery = 'live'; n++; }
+  if (!n) return;
+  if (!running.has(id)) saveChat(id, chat);
+  emit(id, { type: 'messages', messages: chat.messages, running: running.has(id) });
+}
+export function addReply(id, text, agentId) {
+  addMessages(id, [{ role: 'agent', agent: agentId || 'claude', via: 'origin', parts: [{ kind: 'text', text: String(text).slice(0, 8000) }], status: 'done' }]);
+}
+
+// The agent chat that made or last opened this project, and whether Code Motion can continue it in the background.
+const sessionCache = new Map();   // project dir → session id found by searching transcripts
+export function originInfo(id) {
+  const dir = projectDir(id);
+  const o = readJson(path.join(dir, '.cm', 'origin.json'), null);
+  if (!o?.agent || !AGENT_NAMES[o.agent]) return null;
+  const agent = detectAgents().find(a => a.id === o.agent);
+  const cwd = o.cwd && fs.existsSync(o.cwd) ? o.cwd : dir;
+  let session = null, file = null;
+  if (o.agent === 'claude') {
+    session = o.session || sessionCache.get(dir + '|' + o.cwd);
+    if (!session) { session = newestClaudeSession(o.cwd, dir); if (session) sessionCache.set(dir + '|' + o.cwd, session); }
+    file = session ? claudeSessionFile(cwd, session) : null;
+  }
+  let busy = false;   // its transcript changed a moment ago: it is in the middle of a turn
+  try { busy = !!file && Date.now() - fs.statSync(file).mtimeMs < 8000; } catch { }
+  return { agent: o.agent, name: AGENT_NAMES[o.agent], cwd, session, canResume: !!(agent && file), busy };
+}
+function claudeSessionFile(cwd, sid) {
+  const base = path.join(HOME, '.claude', 'projects'), own = path.join(base, slug(cwd), sid + '.jsonl');
+  if (fs.existsSync(own)) return own;
+  try { for (const d of fs.readdirSync(base)) { const f = path.join(base, d, sid + '.jsonl'); if (fs.existsSync(f)) return f; } } catch { }
+  return null;
+}
+
 export function stopChat(id) {
   const r = running.get(id); if (!r) return false;
-  const msgs = loadChat(id).messages; const last = msgs[msgs.length - 1];
+  const msgs = r.chat.messages; const last = msgs[msgs.length - 1];
   if (last) last.stopped = true;
   try { IS_WIN ? r.proc.kill() : process.kill(-r.proc.pid, 'SIGTERM'); } catch { }
   setTimeout(() => { try { IS_WIN ? r.proc.kill('SIGKILL') : process.kill(-r.proc.pid, 'SIGKILL'); } catch { } }, 3000);
@@ -166,15 +217,20 @@ export function stopChat(id) {
 
 function cleanError(t) { return String(t || '').split('\n').filter(l => l.trim()).slice(-3).join('\n').slice(0, 600); }
 
-function commandFor(agent, prompt, session, model) {
+const ORIGIN_SYSTEM = dir => `This turn comes from Code Motion, the user's local video review tool: they typed it in the chat beside the live preview of the project in ${dir}, and they read your answer there. Every file you save in that folder shows in the preview within a second. Do what they ask in that project, keep the answer short (what changed and where on the timeline), and end your turn when done: do not call codemotion_wait in this turn and do not export unless asked.`;
+
+// originDir: continuing the origin chat (its own folder is the working folder; the project folder is added)
+function commandFor(agent, prompt, session, model, originDir = null) {
   const full = getConfig().agentAccess === 'full';
   const m = model && model !== 'default' ? String(model) : null;
   if (agent.id === 'claude') {
-    const args = ['-p', prompt, '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--append-system-prompt', SYSTEM];
+    const args = ['-p', prompt, '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--append-system-prompt', originDir ? ORIGIN_SYSTEM(originDir) : SYSTEM];
     if (m) args.push('--model', m);
+    if (originDir) args.push('--add-dir', originDir, '--disallowedTools', 'mcp__codemotion__codemotion_wait');
     if (full) args.push('--permission-mode', 'bypassPermissions');
     else args.push('--permission-mode', 'acceptEdits', '--allowedTools', 'Read', 'Edit', 'Write', 'Glob', 'Grep', 'TodoWrite',
-      'Bash(ffprobe:*)', 'Bash(ffmpeg:*)', 'Bash(ls:*)', 'Bash(mkdir:*)', 'Bash(cp:*)', 'Bash(mv:*)', 'Bash(cat:*)', 'Bash(node:*)', 'Bash(python3:*)', 'WebSearch', 'WebFetch');
+      'Bash(ffprobe:*)', 'Bash(ffmpeg:*)', 'Bash(ls:*)', 'Bash(mkdir:*)', 'Bash(cp:*)', 'Bash(mv:*)', 'Bash(cat:*)', 'Bash(node:*)', 'Bash(python3:*)', 'WebSearch', 'WebFetch',
+      ...(originDir ? ['mcp__codemotion__codemotion_open', 'mcp__codemotion__codemotion_project', 'mcp__codemotion__codemotion_notes', 'mcp__codemotion__codemotion_note_done', 'mcp__codemotion__codemotion_import'] : []));
     if (session) args.push('--resume', session);
     return { cmd: agent.path, args };
   }
@@ -332,7 +388,7 @@ export async function openAgentChat(id) {
   for (const aid of [...new Set(order)]) {
     const a = list.find(x => x.id === aid); if (!a) continue;
     if (a.id === 'claude') {
-      const sid = (origin?.agent === 'claude' && newestClaudeSession(origin.cwd, dir)) || newestClaudeSession(null, dir) || chat.sessions?.claude;
+      const sid = (origin?.agent === 'claude' && (origin.session || newestClaudeSession(origin.cwd, dir))) || newestClaudeSession(null, dir) || chat.sessions?.claude;
       if (!sid) continue;
       const desktop = fs.existsSync('/usr/lib/claude-desktop') || fs.existsSync(path.join(HOME, '.config/Claude')) || fs.existsSync('/Applications/Claude.app');
       const cwd = origin?.agent === 'claude' && origin.cwd && fs.existsSync(origin.cwd) ? origin.cwd : dir;

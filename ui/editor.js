@@ -437,7 +437,7 @@ export async function renderEditor(root, id, startTime = null) {
   const es = new EventSource(`/api/events?project=${pid}`);
   es.addEventListener('project', ev => external(JSON.parse(ev.data).project));
   es.addEventListener('notes', ev => { const before = new Map(S.notes.map(n => [n.id, n.status])); S.notes = JSON.parse(ev.data).notes; const fixed = S.notes.filter(n => n.status === 'fixed' && before.get(n.id) && before.get(n.id) !== 'fixed'); if (fixed.length) toast(`Fixed: ${fixed.map(n => '#' + n.n).join(', ')}`, 'ok'); drawNotesUi(); chat.redraw(); });
-  es.addEventListener('waiting', ev => { S.waiting = JSON.parse(ev.data).count; waitPill.classList.toggle('on', S.waiting > 0); if (S.side === 'notes') drawSide(); });
+  es.addEventListener('waiting', ev => { S.waiting = JSON.parse(ev.data).count; waitPill.classList.toggle('on', S.waiting > 0); if (S.side === 'notes') drawSide(); chat.refreshOrigin(); });
   es.addEventListener('show', ev => { const d = JSON.parse(ev.data); if (d.id !== id) location.hash = '#/edit/' + encodeURIComponent(d.id) + (d.time != null ? '?t=' + d.time : ''); else if (d.time != null) seek(d.time); toast('Your agent opened this project', 'ok'); });
   es.addEventListener('media', ev => { const d = JSON.parse(ev.data); loadMedia().then(() => { if (d.proxyReady) player.refreshMedia(); }); });
   es.addEventListener('scene', ev => { const d = JSON.parse(ev.data); player.reloadScene(d.src); });

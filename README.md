@@ -14,9 +14,11 @@ Free and open source (MIT). Linux first; macOS works, Windows is best effort.
    agent creates the project, writes the film as code and opens it here. Nothing is rendered.
 2. **Watch it live and mark what's wrong.** Pause on the frame, then point, circle, box or draw on it and write what
    should change. Each note keeps the exact time, frame and pixel position, plus a picture of the frame with the mark.
-3. **Send the notes.** "Fix with AI" sends them to the chat beside the preview, or "Send to the waiting agent chat"
-   sends them to your agent's own chat while it waits (`codemotion_wait`). The agent fixes the code; the preview and
-   timeline update by themselves and the note turns green.
+3. **Send the notes or a message.** The chat beside the preview talks to **your agent chat that made the video** by
+   default (the menu at its top: "Your Claude Code chat" or "Separate chat"). While that chat waits for notes
+   (`codemotion_wait`) your message reaches it live and its answer shows beside the preview; while it is in the middle
+   of a turn the message waits for it; otherwise Code Motion continues that same Claude Code conversation in the
+   background. The agent fixes the code; the preview and timeline update by themselves and the note turns green.
 4. **Export once**, when you're happy.
 
 You can also edit by hand: import several videos, sounds and pictures, then move, trim, split, delete and mute clips,
@@ -64,6 +66,9 @@ sh setup.sh               # once: checks, app menu entry, agent connection
 ./codemotion.sh         # or open it from the menu: http://127.0.0.1:7790 in an app window
 ```
 Projects live in `~/Videos/CodeMotion/<project>/`, settings in `~/.config/codemotion/`, and caches in `~/.cache/codemotion/`.
+Exports draw code scenes on the graphics chip when headless Chrome can use it (software otherwise), in up to four
+browsers at once, and cache them losslessly, so a minute of film takes minutes, not hours. A scene that is not a pure
+function of `t` can set `"sequential": true` in its `scene.json`.
 It stays light: zero npm dependencies, one ffmpeg at a time at low priority, thumbnails and strips made only when
 shown, and the server stops a few minutes after the last window closes.
 
